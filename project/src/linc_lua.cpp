@@ -1,5 +1,6 @@
 #include "./hxcpp.h"
 #include <hx/CFFI.h>
+#include <new>
 
 #include "linc_lua.h"
 #include "lua.hpp"
@@ -123,7 +124,11 @@ namespace linc {
 		}
 
 		void error(lua_State *l, const char *fmt) {
-			luaL_error(l, fmt, "");
+			// luaL_error() treats its second argument as a printf format string. Passing the
+			// message straight through mis-parsed '%' in script error text (e.g. a callback
+			// error mentioning '100%') and read a bogus vararg; forward it as data instead.
+			// luaL_error 第二参是 printf 格式串；错误文案里的 % 会被误解析甚至读垃圾变参。
+			luaL_error(l, "%s", fmt);
 		}
 
 		::String ltypename(lua_State *l, int idx) {
@@ -135,7 +140,13 @@ namespace linc {
 		static luaCallbackFN event_fn = 0;
 
 		static int luaCallback(lua_State *l) {
-			return event_fn(l, ::String(lua_tostring(l, lua_upvalueindex(1))));
+			// Upvalue 1 is a userdata holding the callback name as a ::String made permanent at
+			// registration time (String::createPermanent). Its characters live outside the GC
+			// heap and its hash is baked in, so each callback no longer copies the Lua string
+			// into a fresh GC String (which also re-ran the UTF-8 scan and hash on lookup).
+			// Upvalue 1 存注册时构造好的永久 Haxe String，回调热路径不再每次复制/分配字符串。
+			::String *name = static_cast<::String *>(lua_touserdata(l, lua_upvalueindex(1)));
+			return event_fn(l, *name);
 		}
 
 		void set_callbacks_function(luaCallbackFN fn) {
@@ -143,7 +154,24 @@ namespace linc {
 		}
 
 		void add_callback_function(lua_State *l, const char *name) {
-			lua_pushstring(l, name);
+			// Make the Haxe String permanent once: createPermanent() dedups by content in
+			// hxcpp's rooted permanent-string set, so repeated registrations (every mod script
+			// re-registers the same names) reuse the same buffer and never leak GC memory.
+			// The userdata only owns the small ::String view; Lua frees it with the closure.
+			// 注册时构造一次永久 String（按内容去重、由 hxcpp 永久集合保活），userdata 只放视图。
+			::String permanent = ::String::createPermanent(name, -1);
+			void *slot = lua_newuserdata(l, sizeof(::String));
+			// hxcpp's String only defines a placement `operator new`, no matching placement
+			// delete; MSVC therefore warns C4291 even though String's constructor cannot throw
+			// (it just stores two fields). The userdata is owned by Lua, so nothing leaks.
+#ifdef _MSC_VER
+#pragma warning( push )
+#pragma warning( disable : 4291 )
+#endif
+			new (slot) ::String(permanent);
+#ifdef _MSC_VER
+#pragma warning( pop )
+#endif
 			lua_pushcclosure(l, luaCallback, 1);
 			lua_setglobal(l, name);
 		}
